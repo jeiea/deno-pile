@@ -1,0 +1,31 @@
+{
+  "license": "MIT",
+  "lock": false,
+  "tasks": {
+    "ci": {
+      "dependencies": ["fmt", "lint", "check", "test"]
+    },
+    "fmt": "deno fmt --check",
+    "lint": "deno lint",
+    "check": "deno check",
+    "test": "deno test --doc --allow-all"
+  },
+  "fmt": {
+    "lineWidth": 100
+  },
+  "lint": {
+    "rules": {
+      "exclude": ["no-import-prefix"]
+    }
+  },
+  "imports": {
+    "@std/assert": "jsr:@std/assert@^1.0.14",
+    "@std/path": "jsr:@std/path@^1"
+  },
+  "compilerOptions": {
+    "noFallthroughCasesInSwitch": true,
+    "noUncheckedIndexedAccess": true,
+    "useUnknownInCatchVariables": true
+  },
+  "lib": ["deno.ns", "deno.window", "dom"]
+}
