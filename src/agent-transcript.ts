@@ -172,14 +172,14 @@ function parseClaude(file: string, records: Json[]): Omit<Session, "chars"> {
         call.rejected = r.permissionDecision?.decision === "reject";
       }
       if (r.isMeta) continue;
-      const text = typeof content === "string" ? content : textBlocks(content ?? []);
-      if (!text) continue;
-      events.push({
-        at,
-        kind: "user",
-        text,
-        ...(r.isCompactSummary || HARNESS_NOTICE.test(text) ? { auto: true } : {}),
-      });
+      const text = messageText(content);
+      if (text) events.push(userInput(at, text, { summary: r.isCompactSummary === true }));
+    }
+    if (
+      r.type === "attachment" && r.attachment?.type === "queued_command" && !r.attachment.isMeta
+    ) {
+      const text = messageText(r.attachment.prompt);
+      if (text) events.push(userInput(at, text));
     }
     if (r.type === "assistant") {
       const content = r.message?.content ?? [];
@@ -199,6 +199,20 @@ function parseClaude(file: string, records: Json[]): Omit<Session, "chars"> {
     }
   }
   return { id: basename(file, ".jsonl"), agent: "claude", cwd, events };
+}
+
+function userInput(at: string, text: string, { summary = false } = {}): Event {
+  return {
+    at,
+    kind: "user",
+    text,
+    ...(summary || HARNESS_NOTICE.test(text) ? { auto: true } : {}),
+  };
+}
+
+function messageText(content: unknown): string {
+  if (typeof content === "string") return content;
+  return Array.isArray(content) ? textBlocks(content) : "";
 }
 
 /** Text blocks in one record form one message */

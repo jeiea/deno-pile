@@ -62,6 +62,22 @@ Deno.test("a Claude transcript becomes time-ordered user inputs, replies, finish
       toolUse("t1", "Bash", { command: "sd old new a.css" }),
     ]),
     toolResult("2026-10-14T10:01:05Z", "t1", "error: no match", { isError: true }),
+    {
+      type: "queue-operation",
+      timestamp: "2026-10-14T10:01:30Z",
+      operation: "enqueue",
+      content: "Use blue instead",
+    },
+    queuedInput("2026-10-14T10:01:30Z", "Use blue instead"),
+    {
+      type: "queue-operation",
+      timestamp: "2026-10-14T10:01:31Z",
+      operation: "remove",
+      content: "Use blue instead",
+    },
+    queuedInput("2026-10-14T10:01:40Z", "<agent-message>review done</agent-message>", {
+      isMeta: true,
+    }),
     assistantRecord("2026-10-14T10:02:00Z", [
       toolUse("t2", "Edit", {
         file_path: "/home/user/app/a.css",
@@ -85,6 +101,7 @@ Deno.test("a Claude transcript becomes time-ordered user inputs, replies, finish
         content: [{ type: "text", text: "<task-notification>build done</task-notification>" }],
       },
     }),
+    queuedInput("2026-10-14T10:04:30Z", "<task-notification>test done</task-notification>"),
     // Compaction writes the summary after the boundary with an earlier time
     { type: "system", subtype: "compact_boundary", timestamp: "2026-10-14T10:05:00.765Z" },
     userRecord("2026-10-14T10:05:00.742Z", "Summary of earlier conversation", {
@@ -95,7 +112,8 @@ Deno.test("a Claude transcript becomes time-ordered user inputs, replies, finish
   const session = await load(file);
 
   assertEquals(lastMessages(session), {
-    prompt: "Fix the header color",
+    first_prompt: "Fix the header color",
+    prompt: "Use blue instead",
     reply: "Replacing the color.",
   });
 
@@ -106,7 +124,7 @@ Deno.test("a Claude transcript becomes time-ordered user inputs, replies, finish
     events: [],
     chars: (await Deno.readTextFile(file)).length,
   });
-  assertEquals(session.events, [
+  const events: Session["events"] = [
     { at: "2026-10-14T10:00:00.000Z", kind: "user", text: "Fix the header color" },
     { at: "2026-10-14T10:01:00.000Z", kind: "say", text: "Replacing the color." },
     {
@@ -118,6 +136,7 @@ Deno.test("a Claude transcript becomes time-ordered user inputs, replies, finish
       failed: true,
       rejected: false,
     },
+    { at: "2026-10-14T10:01:30.000Z", kind: "user", text: "Use blue instead" },
     { at: "2026-10-14T10:02:00.000Z", kind: "call", tool: "Skill", input: "style-guide css" },
     {
       at: "2026-10-14T10:02:00.000Z",
@@ -151,13 +170,24 @@ Deno.test("a Claude transcript becomes time-ordered user inputs, replies, finish
       auto: true,
     },
     {
+      at: "2026-10-14T10:04:30.000Z",
+      kind: "user",
+      text: "<task-notification>test done</task-notification>",
+      auto: true,
+    },
+    {
       at: "2026-10-14T10:05:00.742Z",
       kind: "user",
       text: "Summary of earlier conversation",
       auto: true,
     },
     { at: "2026-10-14T10:05:00.765Z", kind: "note", text: "대화 압축" },
-  ]);
+  ];
+  assertEquals(
+    session.events,
+    events,
+    "an input sent mid-turn counts once from its attachment, not from the queue records repeating it",
+  );
 });
 
 Deno.test("a Codex transcript keeps completed items and script failures, and marks automated or unknown sessions", async () => {
@@ -413,6 +443,14 @@ async function writeJsonl(path: string, records: unknown[]) {
 
 function userRecord(at: string, text: string, extra: Record<string, unknown> = {}) {
   return { type: "user", timestamp: at, message: { role: "user", content: text }, ...extra };
+}
+
+function queuedInput(at: string, prompt: string, { isMeta = false } = {}) {
+  return {
+    type: "attachment",
+    timestamp: at,
+    attachment: { type: "queued_command", prompt, ...(isMeta && { isMeta }) },
+  };
 }
 
 function assistantRecord(at: string, content: unknown[]) {
