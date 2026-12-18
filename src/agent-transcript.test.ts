@@ -1,21 +1,82 @@
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { dirname, join } from "@std/path";
-import { conversation, lastMessages, load, type Session } from "./agent-transcript.ts";
+import {
+  conversation,
+  lastMessages,
+  load,
+  messageOf,
+  parse,
+  piBranch,
+  type Session,
+  sessionIdOf,
+  sessionRoots,
+  toolEvents,
+} from "./agent-transcript.ts";
 
 const CLAUDE_ID = "11111111-1111-4111-8111-111111111111";
 const CODEX_ID = "22222222-2222-4222-8222-222222222222";
 const OLD_ID = "33333333-3333-4333-8333-333333333333";
+const PI_ID = "44444444-4444-4444-8444-444444444444";
+const FORK_ID = "55555555-5555-4555-8555-555555555555";
 const SINCE = Date.parse("2026-10-01T00:00:00Z");
 
-Deno.test("transcripts of both agents are found under HOME", async () => {
+Deno.test("a Pi prefix opens a discovered transcript", async () => {
   await using fs = await createTempDir();
   const home = join(fs.path, "home");
   const claude = await writeClaudeTranscript(home);
   const codex = await writeCodexTranscript(join(home, ".codex"));
+  const pi = await writePiTranscript(join(home, ".pi", "agent", "sessions"));
 
   const found = await findRecent({ HOME: home });
 
-  assertEquals(found, [claude, codex].toSorted());
+  assertEquals(found, [claude, codex, pi].toSorted());
+  assertEquals(await openPi({ HOME: home }), { path: pi, agent: "pi", id: PI_ID, prompt: "Plan" });
+});
+
+Deno.test("session folders follow each agent's environment overrides", () => {
+  assertEquals(
+    sessionRoots({ OS: "Windows_NT", USERPROFILE: "/profile", HOME: "/shell" }).codex,
+    "/profile/.codex/sessions",
+    "Windows uses the profile even when the shell also sets HOME",
+  );
+  assertEquals(sessionRoots({ HOME: "/home/user" }), {
+    claude: "/home/user/.claude/projects",
+    codex: "/home/user/.codex/sessions",
+    pi: "/home/user/.pi/agent/sessions",
+  });
+  assertEquals(
+    sessionRoots({
+      USERPROFILE: "/profile",
+      CLAUDE_CONFIG_DIR: "/claude",
+      CODEX_HOME: "/codex",
+      PI_CODING_AGENT_DIR: "/pi",
+    }),
+    { claude: "/claude/projects", codex: "/codex/sessions", pi: "/pi/sessions" },
+  );
+  assertEquals(
+    sessionRoots({ PI_CODING_AGENT_SESSION_DIR: "/pi-sessions" }),
+    { claude: undefined, codex: undefined, pi: "/pi-sessions" },
+    "without a home directory only explicit folders are searched",
+  );
+});
+
+Deno.test("a forked Codex filename keeps both session ids", () => {
+  assertEquals(
+    sessionIdOf("codex", `/s/rollout-anon-${CODEX_ID}.jsonl`),
+    CODEX_ID,
+    "a rollout prefix need not contain a timestamp",
+  );
+  assertEquals(
+    sessionIdOf("codex", "/s/rollout-2026-10-14T10-00-00-example.jsonl"),
+    "example",
+    "timestamped rollouts retain non-UUID session names",
+  );
+  assertEquals(sessionIdOf("claude", `/p/${CLAUDE_ID}.jsonl`), CLAUDE_ID);
+  assertEquals(
+    sessionIdOf("codex", `/s/rollout-2026-10-14T10-00-00-${CODEX_ID}_${FORK_ID}.jsonl`),
+    `${CODEX_ID}_${FORK_ID}`,
+  );
+  assertEquals(sessionIdOf("pi", `/s/2026-10-14T10-00-00-000Z_${PI_ID}.jsonl`), PI_ID);
 });
 
 Deno.test("without HOME, transcripts are found under USERPROFILE and CODEX_HOME, and a session is opened by its id prefix", async () => {
@@ -134,7 +195,6 @@ Deno.test("a Claude transcript becomes time-ordered user inputs, replies, finish
       input: "sd old new a.css",
       output: "error: no match",
       failed: true,
-      rejected: false,
     },
     { at: "2026-10-14T10:01:30.000Z", kind: "user", text: "Use blue instead" },
     { at: "2026-10-14T10:02:00.000Z", kind: "call", tool: "Skill", input: "style-guide css" },
@@ -152,7 +212,6 @@ Deno.test("a Claude transcript becomes time-ordered user inputs, replies, finish
       input: "/home/user/app/a.css\n- red\n+ blue",
       output: "updated",
       failed: false,
-      rejected: false,
     },
     {
       at: "2026-10-14T10:03:01.000Z",
@@ -365,6 +424,293 @@ Deno.test("conversation and last messages leave out automated inputs and repeat 
   ]);
 });
 
+Deno.test("Pi review counts shared history only once", () => {
+  const raw = jsonl(piTree());
+
+  const current = parse(`/s/2026_${PI_ID}.jsonl`, raw, { agent: "pi" });
+  const all = parse(`/s/2026_${PI_ID}.jsonl`, raw, { agent: "pi", branch: "all" });
+
+  assertEquals({ ...current, events: [] }, {
+    id: PI_ID,
+    agent: "pi",
+    cwd: "/home/user/app",
+    events: [],
+    chars: raw.length,
+  });
+  assertEquals(current.events, [
+    { at: "2026-10-14T10:00:00.000Z", kind: "user", text: "Plan" },
+    { at: "2026-10-14T10:01:00.000Z", kind: "say", text: "Two options" },
+    { at: "2026-10-14T10:04:00.000Z", kind: "user", text: "Use spaces" },
+    { at: "2026-10-14T10:05:00.000Z", kind: "say", text: "Converting." },
+    { at: "2026-10-14T10:05:00.000Z", kind: "call", tool: "read", input: "/home/user/app/a.ts" },
+    {
+      at: "2026-10-14T10:05:30.000Z",
+      kind: "call",
+      tool: "bash",
+      input: "fmt --spaces",
+      output: "no such flag",
+      failed: true,
+    },
+    { at: "2026-10-14T10:06:00.000Z", kind: "say", text: "Spaces applied" },
+  ]);
+  assertEquals(
+    all.events.map((e) => e.kind === "call" ? e.input : e.text),
+    [
+      "Plan",
+      "Two options",
+      "Use tabs",
+      "Tabs applied",
+      "Use spaces",
+      "Converting.",
+      "/home/user/app/a.ts",
+      "fmt --spaces",
+      "Spaces applied",
+    ],
+  );
+
+  const future = parse(`/s/2026_${PI_ID}.jsonl`, jsonl([{ type: "session", version: 4 }]), {
+    agent: "pi",
+  });
+  assertEquals(
+    [future.unsupported, future.events],
+    [true, []],
+    "a newer session version must not silently look like an empty conversation",
+  );
+});
+
+Deno.test("Pi branch selection preserves record positions", () => {
+  const records = piTree().map((value, line) => ({ value, line }));
+
+  const tabs = piBranch(records, { leafId: "a2" });
+
+  assertEquals(tabs.map(({ line }) => line), [0, 1, 2, 3, 4]);
+  assertEquals(tabs[2], records[2], "records are returned as given");
+  assertEquals(piBranch(records).map(({ line }) => line), [0, 1, 2, 5, 6, 7, 8]);
+  assertThrows(
+    () => piBranch([{ value: { type: "message" } }]),
+    Error,
+    "Pi",
+    "an entry without an id cannot anchor a branch",
+  );
+  assertThrows(() => piBranch(records, { leafId: "missing" }), Error, "missing");
+  assertThrows(
+    () => piBranch([records[0]!, { value: piEntry("x", "gone", "2026-10-14T10:00:00Z", {}) }]),
+    Error,
+    "gone",
+  );
+});
+
+Deno.test("only visible messages enter a conversation", () => {
+  const cases: [Parameters<typeof messageOf>[0], unknown, ReturnType<typeof messageOf>][] = [
+    [
+      "codex",
+      item("2026-10-14T11:00:00Z", {
+        type: "AgentMessage",
+        phase: "commentary",
+        content: [{ type: "Text", text: "Checking" }],
+      }),
+      { kind: "assistant", text: "Checking", phase: "progress" },
+    ],
+    [
+      "codex",
+      eventMsg({ type: "agent_message", phase: "analysis", message: "private" }),
+      undefined,
+    ],
+    [
+      "codex",
+      eventMsg({ type: "agent_message", message: "Done", phase: "final_answer" }),
+      { kind: "assistant", text: "Done", phase: "final" },
+    ],
+    [
+      "codex",
+      eventMsg({ type: "user_message", message: "Older format input" }),
+      { kind: "user", text: "Older format input", auto: false },
+    ],
+    [
+      "claude",
+      assistantRecord("2026-10-14T10:00:00Z", [{ type: "text", text: "Looking" }], {
+        model: "claude-test-1",
+        stop_reason: "tool_use",
+      }),
+      { kind: "assistant", text: "Looking", phase: "progress", model: "claude-test-1" },
+    ],
+    [
+      "claude",
+      assistantRecord("2026-10-14T10:00:00Z", [{ type: "text", text: "API Error" }], {
+        model: "<synthetic>",
+        stop_reason: "stop_sequence",
+      }),
+      { kind: "assistant", text: "API Error", phase: "final" },
+    ],
+    [
+      "claude",
+      queuedInput("2026-10-14T10:00:00Z", "<task-notification>done</task-notification>"),
+      { kind: "user", text: "<task-notification>done</task-notification>", auto: true },
+    ],
+    ["claude", toolResult("2026-10-14T10:00:00Z", "t1", "ok"), undefined],
+    [
+      "pi",
+      piEntry("a1", "u1", "2026-10-14T10:00:00Z", {
+        role: "assistant",
+        model: "pi-test-1",
+        stopReason: "stop",
+        content: [{ type: "thinking", thinking: "private" }, { type: "text", text: "Answer" }],
+      }),
+      { kind: "assistant", text: "Answer", phase: "final", model: "pi-test-1" },
+    ],
+    [
+      "pi",
+      piEntry("u1", null, "2026-10-14T10:00:00Z", { role: "user", content: "Question" }),
+      { kind: "user", text: "Question", auto: false },
+    ],
+  ];
+
+  for (const [agent, record, expected] of cases) {
+    assertEquals(messageOf(agent, record), expected, JSON.stringify(record));
+  }
+});
+
+Deno.test("tool results pair with their original calls", () => {
+  const codex = [
+    responseItem("2026-10-14T11:00:00Z", {
+      type: "custom_tool_call",
+      call_id: "s1",
+      input: "run()",
+    }),
+    item("2026-10-14T11:00:01Z", {
+      type: "CommandExecution",
+      id: "e1",
+      command: ["bash", "-lc", "deno test"],
+      exit_code: 1,
+      aggregated_output: "1 FAILED",
+    }),
+    responseItem("2026-10-14T11:00:02Z", {
+      type: "custom_tool_call_output",
+      call_id: "s1",
+      output: [{ type: "input_text", text: "Script completed" }],
+    }),
+    responseItem("2026-10-14T11:01:00Z", {
+      type: "custom_tool_call",
+      call_id: "s2",
+      input: "bad(",
+    }),
+    responseItem("2026-10-14T11:01:01Z", {
+      type: "custom_tool_call_output",
+      call_id: "s2",
+      output: "SyntaxError",
+    }),
+    responseItem("2026-10-14T11:02:00Z", {
+      type: "custom_tool_call",
+      call_id: "s3",
+      input: "for (const x of xs) yield x",
+    }),
+    responseItem("2026-10-14T11:02:01Z", {
+      type: "custom_tool_call_output",
+      call_id: "s3",
+      output: "Script running with cell ID 7",
+    }),
+    responseItem("2026-10-14T11:02:02Z", {
+      type: "custom_tool_call_output",
+      call_id: "s3",
+      output: [{ type: "input_text", text: '["chunk",0,"partial output"]' }],
+    }),
+  ].map((value, line) => ({ value, line }));
+  const claude = [
+    assistantRecord("2026-10-14T10:00:00Z", [toolUse("t1", "Read", { file_path: "/home/user/a" })]),
+    toolResult("2026-10-14T10:00:01Z", "t1", "text"),
+    assistantRecord("2026-10-14T10:01:00Z", [toolUse("t2", "Bash", { command: "rm -r /" })]),
+    toolResult("2026-10-14T10:01:01Z", "t2", "denied", { isError: true, rejected: true }),
+  ].map((value, line) => ({ value, line }));
+  const pi = piTree().map((value, line) => ({ value, line }));
+
+  const lines = (
+    agent: Parameters<typeof toolEvents>[0],
+    records: { value: unknown; line: number }[],
+  ) =>
+    [...toolEvents(agent, records)].map(({ record, event }) => [
+      record.line,
+      event,
+    ]);
+
+  const internal = ["reasoning", "Reasoning", "UnknownInternal"].map((type, line) => ({
+    line,
+    value: item("2026-10-14T11:00:00Z", { type, summary: "private" }),
+  }));
+  assertEquals(lines("codex", internal), [], "only recognized tool items may be shown as calls");
+  assertEquals(lines("codex", codex), [
+    [1, { kind: "call", id: "e1", tool: "exec", input: "deno test" }],
+    [1, { kind: "result", id: "e1", tool: "exec", status: "failed", output: "1 FAILED" }],
+    [3, { kind: "call", id: "s2", tool: "script", input: "bad(" }],
+    [4, { kind: "result", id: "s2", tool: "script", status: "failed", output: "SyntaxError" }],
+  ]);
+  assertEquals(lines("claude", claude), [
+    [0, { kind: "call", id: "t1", tool: "Read", input: "/home/user/a" }],
+    [1, { kind: "result", id: "t1", tool: "Read", status: "success", output: "text" }],
+    [2, { kind: "call", id: "t2", tool: "Bash", input: "rm -r /" }],
+    [3, { kind: "result", id: "t2", tool: "Bash", status: "rejected", output: "denied" }],
+  ]);
+  assertEquals(lines("pi", pi), [
+    [6, { kind: "call", id: "c0", tool: "read", input: "/home/user/app/a.ts" }],
+    [6, { kind: "call", id: "c1", tool: "bash", input: "fmt --spaces" }],
+    [7, { kind: "result", id: "c1", tool: "bash", status: "failed", output: "no such flag" }],
+  ]);
+});
+
+function piTree() {
+  const say = (text: string, extra: Record<string, unknown> = {}) => ({
+    role: "assistant",
+    model: "pi-test-1",
+    stopReason: "stop",
+    content: [{ type: "text", text }],
+    ...extra,
+  });
+  return [
+    { type: "session", version: 3, id: PI_ID, cwd: "/home/user/app" },
+    piEntry("u1", null, "2026-10-14T10:00:00Z", { role: "user", content: "Plan" }),
+    piEntry("a1", "u1", "2026-10-14T10:01:00Z", say("Two options")),
+    piEntry("u2", "a1", "2026-10-14T10:02:00Z", { role: "user", content: "Use tabs" }),
+    piEntry("a2", "u2", "2026-10-14T10:03:00Z", say("Tabs applied")),
+    piEntry("u3", "a1", "2026-10-14T10:04:00Z", { role: "user", content: "Use spaces" }),
+    piEntry(
+      "a3",
+      "u3",
+      "2026-10-14T10:05:00Z",
+      say("Converting.", {
+        stopReason: "toolUse",
+        content: [
+          { type: "thinking", thinking: "private" },
+          { type: "text", text: "Converting." },
+          { type: "toolCall", id: "c0", name: "read", arguments: { path: "/home/user/app/a.ts" } },
+          { type: "toolCall", id: "c1", name: "bash", arguments: { command: "fmt --spaces" } },
+        ],
+      }),
+    ),
+    piEntry("r3", "a3", "2026-10-14T10:05:30Z", {
+      role: "toolResult",
+      toolCallId: "c1",
+      toolName: "bash",
+      isError: true,
+      content: [{ type: "text", text: "no such flag" }],
+    }),
+    piEntry("a4", "r3", "2026-10-14T10:06:00Z", say("Spaces applied")),
+  ];
+}
+
+function piEntry(id: string, parentId: string | null, at: string, message: unknown) {
+  return { type: "message", id, parentId, timestamp: at, message };
+}
+
+function openPi(env: Record<string, string>) {
+  return runWithEnv(
+    env,
+    `
+    const path = await locate(${JSON.stringify(PI_ID.slice(0, 8))});
+    const { agent, id, events } = await load(path);
+    return { path, agent, id, prompt: events[0]?.text };
+  `,
+  );
+}
+
 function findRecent(env: Record<string, string>) {
   return runWithEnv(env, `return (await findTranscripts(${SINCE})).toSorted();`);
 }
@@ -436,9 +782,19 @@ async function writeCodexTranscript(codexHome: string) {
   return path;
 }
 
+async function writePiTranscript(root: string) {
+  const path = join(root, "--home-user-app--", `2026-10-14T10-00-00-000Z_${PI_ID}.jsonl`);
+  await writeJsonl(path, piTree());
+  return path;
+}
+
 async function writeJsonl(path: string, records: unknown[]) {
   await Deno.mkdir(dirname(path), { recursive: true });
-  await Deno.writeTextFile(path, records.map((r) => JSON.stringify(r) + "\n").join(""));
+  await Deno.writeTextFile(path, jsonl(records));
+}
+
+function jsonl(records: unknown[]) {
+  return records.map((r) => JSON.stringify(r) + "\n").join("");
 }
 
 function userRecord(at: string, text: string, extra: Record<string, unknown> = {}) {
@@ -453,8 +809,8 @@ function queuedInput(at: string, prompt: string, { isMeta = false } = {}) {
   };
 }
 
-function assistantRecord(at: string, content: unknown[]) {
-  return { type: "assistant", timestamp: at, message: { content } };
+function assistantRecord(at: string, content: unknown[], extra: Record<string, unknown> = {}) {
+  return { type: "assistant", timestamp: at, message: { content, ...extra } };
 }
 
 function toolUse(id: string, name: string, input: unknown) {
@@ -477,6 +833,10 @@ function toolResult(
 
 function item(at: string, body: Record<string, unknown>) {
   return { type: "event_msg", timestamp: at, payload: { type: "item_completed", item: body } };
+}
+
+function eventMsg(payload: Record<string, unknown>) {
+  return { type: "event_msg", timestamp: "2026-10-14T11:00:00Z", payload };
 }
 
 function responseItem(at: string, payload: Record<string, unknown>) {
