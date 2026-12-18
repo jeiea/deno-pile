@@ -1,4 +1,4 @@
-import { assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { assertEquals, assertInstanceOf, assertRejects, assertThrows } from "@std/assert";
 import { dirname, join } from "@std/path";
 import {
   conversation,
@@ -11,6 +11,7 @@ import {
   sessionIdOf,
   sessionRoots,
   toolEvents,
+  TranscriptError,
 } from "./agent-transcript.ts";
 
 const CLAUDE_ID = "11111111-1111-4111-8111-111111111111";
@@ -103,7 +104,7 @@ Deno.test("without HOME, transcripts are found under USERPROFILE and CODEX_HOME,
     path: codex,
     agent: "codex",
     id: CODEX_ID,
-    missing: "세션 없음: 99999999",
+    missing: { kind: "session_not_found", id: "99999999" },
   });
 
   const codexOnly = await findRecent({ CODEX_HOME: codexHome });
@@ -370,11 +371,26 @@ Deno.test("a Codex transcript keeps completed items and script failures, and mar
   assertEquals([unknown.unsupported, unknown.events], [true, []]);
 });
 
-Deno.test("a half-written last line is skipped until finished, and a broken line names its file and line", async () => {
+Deno.test("unsupported transcripts are flagged without printing warnings", async () => {
+  const flags = await runWithEnv(
+    {},
+    `
+    const codex = JSON.stringify({ type: "response_item", payload: { type: "message" } });
+    const pi = JSON.stringify({ type: "session", version: 4 });
+    return [
+      parse("legacy.jsonl", codex, { agent: "codex" }).unsupported,
+      parse("future.jsonl", pi, { agent: "pi" }).unsupported,
+    ];
+  `,
+  );
+  assertEquals(flags, [true, true]);
+});
+
+Deno.test("a broken JSON line retains its location and cause", async () => {
   await using fs = await createTempDir();
   const file = join(fs.path, `${CLAUDE_ID}.jsonl`);
   await writeJsonl(file, [userRecord("2026-10-14T10:00:00Z", "Fix the header")]);
-  await Deno.writeTextFile(file, `{"type":"user","timestamp":"2026-10-14T10:01:00Z"`, {
+  await Deno.writeTextFile(file, `\n{"type":"user","timestamp":"2026-10-14T10:01:00Z"`, {
     append: true,
   });
 
@@ -382,7 +398,13 @@ Deno.test("a half-written last line is skipped until finished, and a broken line
 
   await Deno.writeTextFile(file, ",\n", { append: true });
 
-  await assertRejects(() => load(file), Error, `${file}:2 기록 해석 실패`);
+  const error = await assertRejects(() => load(file), TranscriptError);
+  assertEquals(
+    error.detail,
+    { kind: "invalid_json", file, line: 3 },
+    "blank lines count towards the source line number",
+  );
+  assertInstanceOf(error.cause, SyntaxError);
 });
 
 Deno.test("conversation and last messages leave out automated inputs and repeat the first prompt only when there are several", () => {
@@ -486,18 +508,23 @@ Deno.test("Pi branch selection preserves record positions", () => {
   assertEquals(tabs.map(({ line }) => line), [0, 1, 2, 3, 4]);
   assertEquals(tabs[2], records[2], "records are returned as given");
   assertEquals(piBranch(records).map(({ line }) => line), [0, 1, 2, 5, 6, 7, 8]);
-  assertThrows(
-    () => piBranch([{ value: { type: "message" } }]),
-    Error,
-    "Pi",
-    "an entry without an id cannot anchor a branch",
-  );
-  assertThrows(() => piBranch(records, { leafId: "missing" }), Error, "missing");
-  assertThrows(
-    () => piBranch([records[0]!, { value: piEntry("x", "gone", "2026-10-14T10:00:00Z", {}) }]),
-    Error,
-    "gone",
-  );
+});
+
+Deno.test("Pi branch errors identify the broken link", () => {
+  const branchError = (value: unknown) =>
+    assertThrows(() => piBranch([{ value }]), TranscriptError).detail;
+
+  assertEquals(branchError({ type: "message" }), { kind: "pi_missing_entry_id" });
+  assertEquals(branchError({ id: "a", parentId: 3 }), { kind: "pi_invalid_parent_id", id: "a" });
+  assertEquals(branchError({ id: "a", parentId: "a" }), { kind: "pi_cycle", id: "a" });
+  assertEquals(branchError({ id: "a", parentId: "gone" }), {
+    kind: "pi_entry_not_found",
+    id: "gone",
+  });
+  assertEquals(assertThrows(() => piBranch([], { leafId: "missing" }), TranscriptError).detail, {
+    kind: "pi_entry_not_found",
+    id: "missing",
+  }, "an unknown leaf is also a missing entry");
 });
 
 Deno.test("only visible messages enter a conversation", () => {
@@ -722,7 +749,10 @@ function openByIdPrefix(env: Record<string, string>) {
     `
     const path = await locate(${JSON.stringify(CODEX_ID.slice(0, 8))});
     const { agent, id } = await load(path);
-    const missing = await locate("99999999").catch((error) => error.message);
+    const missing = await locate("99999999").catch((error) => {
+      if (!(error instanceof TranscriptError)) throw error;
+      return error.detail;
+    });
     return { path, agent, id, missing };
   `,
   );
@@ -735,7 +765,7 @@ function openByIdPrefix(env: Record<string, string>) {
 async function runWithEnv(env: Record<string, string>, body: string) {
   const module = new URL("./agent-transcript.ts", import.meta.url).href;
   const script = `
-    import { findTranscripts, load, locate } from ${JSON.stringify(module)};
+    import { findTranscripts, load, locate, parse, TranscriptError } from ${JSON.stringify(module)};
     console.log(JSON.stringify(await (async () => { ${body} })()));
   `;
   const { success, stdout, stderr } = await new Deno.Command(Deno.execPath(), {
@@ -745,6 +775,7 @@ async function runWithEnv(env: Record<string, string>, body: string) {
   }).output();
   const decoder = new TextDecoder();
   if (!success) throw new Error(decoder.decode(stderr));
+  assertEquals(decoder.decode(stderr), "");
   return JSON.parse(decoder.decode(stdout));
 }
 

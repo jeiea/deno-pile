@@ -4,6 +4,22 @@ import { walk } from "jsr:@std/fs@^1/walk";
 
 export type Agent = "codex" | "claude" | "pi";
 
+export type TranscriptErrorDetail =
+  | { kind: "session_not_found"; id: string }
+  | { kind: "invalid_json"; file: string; line: number }
+  | { kind: "pi_entry_not_found"; id: string }
+  | { kind: "pi_cycle"; id: string }
+  | { kind: "pi_missing_entry_id" }
+  | { kind: "pi_invalid_parent_id"; id: string };
+
+export class TranscriptError extends Error {
+  override name = "TranscriptError";
+
+  constructor(readonly detail: TranscriptErrorDetail, options?: ErrorOptions) {
+    super(detail.kind, options);
+  }
+}
+
 export const HOME = Deno.env.get("HOME") || Deno.env.get("USERPROFILE");
 
 function defaultRoots() {
@@ -57,7 +73,7 @@ export async function locate(id: string) {
     if (fileId.startsWith(id)) prefix ??= path;
   }
   if (prefix) return prefix;
-  throw new Error(`세션 없음: ${id}`);
+  throw new TranscriptError({ kind: "session_not_found", id });
 }
 
 export function agentOf(path: string): Agent {
@@ -119,7 +135,7 @@ export interface Session {
   events: Event[];
   chars: number;
   automated?: boolean;
-  /** Unknown format left events empty. Retro warns and skips it, a single lookup fails */
+  /** The format is unsupported. Callers decide whether to skip the transcript or fail. */
   unsupported?: boolean;
 }
 
@@ -198,8 +214,8 @@ export function piBranch<T extends { value: unknown }>(
   let id = leafId ?? [...entries.keys()].at(-1);
   while (id != null) {
     const record = entries.get(id);
-    if (!record) throw new Error(`Pi 기록 항목 없음: ${id}`);
-    if (onBranch.has(id)) throw new Error(`Pi 기록 순환: ${id}`);
+    if (!record) throw new TranscriptError({ kind: "pi_entry_not_found", id });
+    if (onBranch.has(id)) throw new TranscriptError({ kind: "pi_cycle", id });
     onBranch.add(id);
     id = entryOf(record).parentId ?? undefined;
   }
@@ -245,14 +261,15 @@ const TOOL_READERS: Record<
 > = { claude: claudeTools, codex: codexTools, pi: piTools };
 
 function parseLines(file: string, raw: string): Json[] {
-  const lines = raw.split("\n").filter(Boolean);
+  const lines = raw.split("\n");
   return lines.flatMap((line, i) => {
+    if (!line) return [];
     try {
       return [JSON.parse(line)];
     } catch (error) {
       // A session in progress may still be writing its last line
       if (i === lines.length - 1 && !raw.endsWith("\n")) return [];
-      throw new Error(`${file}:${i + 1} 기록 해석 실패`, { cause: error });
+      throw new TranscriptError({ kind: "invalid_json", file, line: i + 1 }, { cause: error });
     }
   });
 }
@@ -405,10 +422,6 @@ function describeClaudeInput(tool: string, input: Json): string {
 }
 
 function parseCodex(file: string, records: Json[]): Omit<Session, "chars"> {
-  const unsupported = isUnknownCodexFormat(records);
-  if (unsupported) {
-    console.error(`지원하지 않는 코덱스 기록 형식, 건너뜀: ${file}`);
-  }
   const meta = records.find((r) => r.type === "session_meta")?.payload ?? {};
   return {
     id: sessionIdOf("codex", file),
@@ -416,14 +429,10 @@ function parseCodex(file: string, records: Json[]): Omit<Session, "chars"> {
     cwd: meta.cwd ?? "",
     events: eventsOf("codex", records),
     automated: (meta.thread_source ?? "user") !== "user",
-    unsupported,
+    unsupported: isUnknownCodexFormat(records),
   };
 }
 
-/**
- * Messages without events mean the transcript format changed. Warn so retro does not silently come
- * up empty
- */
 function isUnknownCodexFormat(records: Json[]) {
   const talked = records.some((r) => r.type === "response_item" && r.payload?.type === "message");
   const parsed = records.some((r) => r.payload?.type === "item_completed" || codexMessage(r));
@@ -526,7 +535,6 @@ function parsePi(file: string, records: Json[], branch: Branch): Omit<Session, "
   const header = records[0];
   const session = { id: sessionIdOf("pi", file), agent: "pi" as const, cwd: header?.cwd ?? "" };
   if (!isPiHeader(header)) {
-    console.error(`지원하지 않는 Pi 기록 형식, 건너뜀: ${file}`);
     return { ...session, events: [], unsupported: true };
   }
   const shown = branch === "all"
@@ -544,10 +552,12 @@ function entryOf({ value }: { value: unknown }) {
     typeof value !== "object" || !value || !("id" in value) || typeof value.id !== "string" ||
     !value.id
   ) {
-    throw new Error("Pi 기록 항목 ID 없음");
+    throw new TranscriptError({ kind: "pi_missing_entry_id" });
   }
   const parentId = "parentId" in value ? value.parentId : null;
-  if (parentId !== null && typeof parentId !== "string") throw new Error("Pi 부모 ID 오류");
+  if (parentId !== null && typeof parentId !== "string") {
+    throw new TranscriptError({ kind: "pi_invalid_parent_id", id: value.id });
+  }
   return { id: value.id, parentId };
 }
 
